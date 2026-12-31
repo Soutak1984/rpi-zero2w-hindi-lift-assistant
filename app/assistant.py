@@ -6,6 +6,7 @@ This prototype is not a certified lift controller.
 """
 import json
 import logging
+import queue
 import shutil
 import subprocess
 import tempfile
@@ -44,14 +45,20 @@ PIPER_BIN = CONFIG.get("piper_executable", "/opt/hindi-lift-assistant/venv/bin/p
 ALSA_OUTPUT = CONFIG.get("output_alsa_device", "plughw:0,0")
 
 
-def speak(text, input_stream=None):
-    """Speak one complete announcement through the selected USB DAC."""
+def speak(text, input_stream=None, audio_queue=None, recognizer=None):
+    """Pause capture, play one announcement, then resume with a clean queue."""
     stopped = False
     wav_path = None
     try:
         if input_stream is not None:
             input_stream.stop()
             stopped = True
+            if audio_queue is not None:
+                while True:
+                    try:
+                        audio_queue.get_nowait()
+                    except queue.Empty:
+                        break
 
         if not Path(PIPER_BIN).exists() and shutil.which(PIPER_BIN) is None:
             raise FileNotFoundError(f"Piper executable not found: {PIPER_BIN}")
@@ -60,19 +67,15 @@ def speak(text, input_stream=None):
 
         with tempfile.NamedTemporaryFile(prefix="lift-tts-", suffix=".wav", delete=False) as wav:
             wav_path = wav.name
-
         subprocess.run(
             [PIPER_BIN, "--model", str(PIPER_MODEL), "--output_file", wav_path],
-            input=text + "\n",
-            text=True,
-            check=True,
+            input=text + "\n", text=True, check=True,
             timeout=int(CONFIG.get("tts_timeout_seconds", 45)),
             stdout=subprocess.DEVNULL,
         )
         subprocess.run(
             ["aplay", "-q", "-D", ALSA_OUTPUT, wav_path],
-            check=True,
-            timeout=int(CONFIG.get("playback_timeout_seconds", 30)),
+            check=True, timeout=int(CONFIG.get("playback_timeout_seconds", 30)),
         )
     except Exception:
         log.exception("Hindi TTS playback failed")
@@ -81,6 +84,8 @@ def speak(text, input_stream=None):
             Path(wav_path).unlink(missing_ok=True)
         if stopped:
             try:
+                if recognizer is not None:
+                    recognizer.Reset()
                 input_stream.start()
             except Exception:
                 log.exception("Could not restart microphone capture")
@@ -100,56 +105,96 @@ def main():
     for floor, pin in CONFIG["gpio_by_floor"].items():
         gpio[floor] = OutputDevice(int(pin), active_high=not active_low, initial_value=False)
 
-    model = Model(CONFIG["model_path"])
     rate = int(CONFIG.get("sample_rate", 16000))
-    recognizer = KaldiRecognizer(model, rate)
+    channels = int(CONFIG.get("channels", 1))
     input_device = CONFIG.get("input_device")
-    wake_phrases = CONFIG.get("wake_phrases", ["राधे राधे"])
+    model = Model(CONFIG["model_path"])
+
+    # Restrict decoding to the phrases this appliance actually needs.
+    grammar_phrases = list(CONFIG.get("wake_phrases", ["राधे राधे"]))
+    for aliases in FLOOR_ALIASES.values():
+        grammar_phrases.extend(aliases)
+    grammar = json.dumps(grammar_phrases + ["[unk]"], ensure_ascii=False)
+    recognizer = KaldiRecognizer(model, rate, grammar)
+    recognizer.SetWords(False)
+
+    audio_queue = queue.Queue(maxsize=16)  # up to 4 seconds at 250 ms per block
+    callback_stats = {"dropped": 0, "device_overflows": 0}
+    last_stats_log = time.monotonic()
     command_deadline = 0
+    wake_phrases = CONFIG.get("wake_phrases", ["राधे राधे"])
+
+    def audio_callback(indata, frames, time_info, status):
+        if status:
+            callback_stats["device_overflows"] += 1
+        try:
+            audio_queue.put_nowait(bytes(indata))
+        except queue.Full:
+            callback_stats["dropped"] += 1
+
     log.info("Assistant ready. Wake phrase: %s", ", ".join(wake_phrases))
-    log.info("Microphone input device: %s at %s Hz", input_device, rate)
+    log.info("Microphone input device: %s at %s Hz; callback capture enabled", input_device, rate)
+    log.info("Hindi command grammar enabled; queue capacity: 4 seconds")
     log.info("Hindi TTS voice: Priyamvada (hi_IN), ALSA output: %s", ALSA_OUTPUT)
 
     try:
         with sd.RawInputStream(
             samplerate=rate,
-            blocksize=8000,
+            blocksize=4000,
             device=input_device,
             dtype="int16",
-            channels=int(CONFIG.get("channels", 1)),
+            channels=channels,
+            callback=audio_callback,
         ) as stream:
             while True:
-                # Read 0.5 seconds per iteration. This gives the Zero 2 W
-                # more time for Vosk decoding than the previous 0.25-second read.
-                data, overflowed = stream.read(8000)
-                if overflowed:
-                    log.warning("Audio input overflow")
-                if not recognizer.AcceptWaveform(bytes(data)):
+                try:
+                    data = audio_queue.get(timeout=1.0)
+                except queue.Empty:
                     continue
-                result = json.loads(recognizer.Result())
-                text = result.get("text", "").strip()
-                if not text:
-                    continue
-                log.info("Recognized: %s", text)
+
+                if recognizer.AcceptWaveform(data):
+                    result = json.loads(recognizer.Result())
+                    text = result.get("text", "").strip()
+                    if text:
+                        log.info("Recognized: %s", text)
+                        now = time.monotonic()
+                        normalized = text.replace(" ", "")
+                        wake_found = any(p.replace(" ", "") in normalized for p in wake_phrases)
+                        if wake_found:
+                            command_deadline = now + int(CONFIG.get("command_window_seconds", 8))
+                            speak(
+                                "जी, बताइए कौन से फ्लोर पर जाना है",
+                                stream, audio_queue, recognizer,
+                            )
+                            continue
+
+                        if now <= command_deadline:
+                            floor = identify_floor(text)
+                            command_deadline = 0
+                            if floor is None:
+                                speak("माफ़ कीजिए, फ्लोर समझ नहीं आया", stream, audio_queue, recognizer)
+                                continue
+
+                            speak(
+                                FLOOR_NAMES[floor] + " के लिए अनुरोध भेज रही हूँ",
+                                stream, audio_queue, recognizer,
+                            )
+                            device = gpio[floor]
+                            device.on()
+                            time.sleep(max(0.1, int(CONFIG.get("pulse_ms", 500)) / 1000.0))
+                            device.off()
+                            log.info("Issued %s pulse on BCM GPIO %s", floor, CONFIG["gpio_by_floor"][floor])
+                        else:
+                            log.debug("Ignoring speech without wake phrase")
+
                 now = time.monotonic()
-                if any(phrase in text for phrase in wake_phrases):
-                    command_deadline = now + int(CONFIG.get("command_window_seconds", 8))
-                    speak("जी, बताइए कौन से फ्लोर पर जाना है", stream)
-                    continue
-                if now <= command_deadline:
-                    floor = identify_floor(text)
-                    command_deadline = 0
-                    if floor is None:
-                        speak("माफ़ कीजिए, फ्लोर समझ नहीं आया", stream)
-                        continue
-                    speak(FLOOR_NAMES[floor] + " के लिए अनुरोध भेज रही हूँ", stream)
-                    device = gpio[floor]
-                    device.on()
-                    time.sleep(max(0.1, int(CONFIG.get("pulse_ms", 500)) / 1000.0))
-                    device.off()
-                    log.info("Issued %s pulse on BCM GPIO %s", floor, CONFIG["gpio_by_floor"][floor])
-                else:
-                    log.debug("Ignoring speech without wake phrase")
+                if now - last_stats_log >= 10:
+                    if callback_stats["dropped"] or callback_stats["device_overflows"]:
+                        log.warning(
+                            "Audio stats: dropped_blocks=%d device_overflows=%d",
+                            callback_stats["dropped"], callback_stats["device_overflows"],
+                        )
+                    last_stats_log = now
     finally:
         for device in gpio.values():
             device.off()
