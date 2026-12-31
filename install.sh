@@ -21,7 +21,7 @@ install -m 0755 app/assistant.py "$BASE/assistant.py"
 VOSK_DIR="$BASE/models/vosk-model-small-hi-0.22"
 VOSK_ZIP="/tmp/vosk-model-small-hi-0.22.zip"
 if [[ ! -d "$VOSK_DIR" ]]; then
-  wget -O "$VOSK_ZIP" "https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip"
+  wget --tries=3 -O "$VOSK_ZIP" "https://alphacephei.com/vosk/models/vosk-model-small-hi-0.22.zip"
   unzip -q "$VOSK_ZIP" -d "$BASE/models"
   rm -f "$VOSK_ZIP"
 fi
@@ -34,12 +34,14 @@ python3 -m venv --system-site-packages "$BASE/venv"
 VOICE_BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/hi/hi_IN/priyamvada/medium"
 VOICE="$BASE/voices/hi_IN-priyamvada-medium"
 if [[ ! -s "$VOICE.onnx" ]]; then
-  wget -L --retry-tries=3 -O "$VOICE.onnx" "$VOICE_BASE/hi_IN-priyamvada-medium.onnx"
+  wget --tries=3 --timeout=30 -L -O "$VOICE.onnx" "$VOICE_BASE/hi_IN-priyamvada-medium.onnx"
 fi
 if [[ ! -s "$VOICE.onnx.json" ]]; then
-  wget -L --retry-tries=3 -O "$VOICE.onnx.json" "$VOICE_BASE/hi_IN-priyamvada-medium.onnx.json"
+  wget --tries=3 --timeout=30 -L -O "$VOICE.onnx.json" "$VOICE_BASE/hi_IN-priyamvada-medium.onnx.json"
 fi
 
+test -s "$VOICE.onnx"
+test -s "$VOICE.onnx.json"
 "$BASE/venv/bin/piper" --help >/dev/null
 
 cat >/etc/systemd/system/hindi-lift-assistant.service <<'UNIT'
