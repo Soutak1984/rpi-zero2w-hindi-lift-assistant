@@ -45,11 +45,7 @@ ALSA_OUTPUT = CONFIG.get("output_alsa_device", "plughw:0,0")
 
 
 def speak(text, input_stream=None):
-    """Speak one complete announcement through the selected USB DAC.
-
-    Pause capture during playback so the microphone does not feed the
-    assistant's own announcement back into Vosk.
-    """
+    """Speak one complete announcement through the selected USB DAC."""
     stopped = False
     wav_path = None
     try:
@@ -65,8 +61,6 @@ def speak(text, input_stream=None):
         with tempfile.NamedTemporaryFile(prefix="lift-tts-", suffix=".wav", delete=False) as wav:
             wav_path = wav.name
 
-        # Piper creates a complete WAV first; aplay starts only after synthesis
-        # finishes. This avoids truncated/overlapping chunks on the USB DAC.
         subprocess.run(
             [PIPER_BIN, "--model", str(PIPER_MODEL), "--output_file", wav_path],
             input=text + "\n",
@@ -113,6 +107,7 @@ def main():
     wake_phrases = CONFIG.get("wake_phrases", ["राधे राधे"])
     command_deadline = 0
     log.info("Assistant ready. Wake phrase: %s", ", ".join(wake_phrases))
+    log.info("Microphone input device: %s at %s Hz", input_device, rate)
     log.info("Hindi TTS voice: Priyamvada (hi_IN), ALSA output: %s", ALSA_OUTPUT)
 
     try:
@@ -124,7 +119,9 @@ def main():
             channels=int(CONFIG.get("channels", 1)),
         ) as stream:
             while True:
-                data, overflowed = stream.read(4000)
+                # Read 0.5 seconds per iteration. This gives the Zero 2 W
+                # more time for Vosk decoding than the previous 0.25-second read.
+                data, overflowed = stream.read(8000)
                 if overflowed:
                     log.warning("Audio input overflow")
                 if not recognizer.AcceptWaveform(bytes(data)):
