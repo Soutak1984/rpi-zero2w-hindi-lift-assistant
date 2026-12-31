@@ -6,7 +6,9 @@ This prototype is not a certified lift controller.
 """
 import json
 import logging
+import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,11 +36,61 @@ FLOOR_NAMES = {
     "fourth": "चौथा फ्लोर",
 }
 
-def speak(text):
+PIPER_MODEL = Path(CONFIG.get(
+    "tts_model_path",
+    "/opt/hindi-lift-assistant/voices/hi_IN-priyamvada-medium.onnx",
+))
+PIPER_BIN = CONFIG.get("piper_executable", "/opt/hindi-lift-assistant/venv/bin/piper")
+ALSA_OUTPUT = CONFIG.get("output_alsa_device", "plughw:0,0")
+
+
+def speak(text, input_stream=None):
+    """Speak one complete announcement through the selected USB DAC.
+
+    Pause capture during playback so the microphone does not feed the
+    assistant's own announcement back into Vosk.
+    """
+    stopped = False
+    wav_path = None
     try:
-        subprocess.run(["espeak-ng", "-v", "hi", text], check=False, timeout=10)
+        if input_stream is not None:
+            input_stream.stop()
+            stopped = True
+
+        if not Path(PIPER_BIN).exists() and shutil.which(PIPER_BIN) is None:
+            raise FileNotFoundError(f"Piper executable not found: {PIPER_BIN}")
+        if not PIPER_MODEL.is_file():
+            raise FileNotFoundError(f"Piper Hindi voice model not found: {PIPER_MODEL}")
+
+        with tempfile.NamedTemporaryFile(prefix="lift-tts-", suffix=".wav", delete=False) as wav:
+            wav_path = wav.name
+
+        # Piper creates a complete WAV first; aplay starts only after synthesis
+        # finishes. This avoids truncated/overlapping chunks on the USB DAC.
+        subprocess.run(
+            [PIPER_BIN, "--model", str(PIPER_MODEL), "--output_file", wav_path],
+            input=text + "\n",
+            text=True,
+            check=True,
+            timeout=int(CONFIG.get("tts_timeout_seconds", 45)),
+            stdout=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["aplay", "-q", "-D", ALSA_OUTPUT, wav_path],
+            check=True,
+            timeout=int(CONFIG.get("playback_timeout_seconds", 30)),
+        )
     except Exception:
-        log.exception("TTS failed")
+        log.exception("Hindi TTS playback failed")
+    finally:
+        if wav_path:
+            Path(wav_path).unlink(missing_ok=True)
+        if stopped:
+            try:
+                input_stream.start()
+            except Exception:
+                log.exception("Could not restart microphone capture")
+
 
 def identify_floor(text):
     text = text.lower()
@@ -46,6 +98,7 @@ def identify_floor(text):
         if any(alias in text for alias in aliases):
             return floor
     return None
+
 
 def main():
     gpio = {}
@@ -57,14 +110,19 @@ def main():
     rate = int(CONFIG.get("sample_rate", 16000))
     recognizer = KaldiRecognizer(model, rate)
     input_device = CONFIG.get("input_device")
-    output_device = CONFIG.get("output_device")
     wake_phrases = CONFIG.get("wake_phrases", ["राधे राधे"])
     command_deadline = 0
     log.info("Assistant ready. Wake phrase: %s", ", ".join(wake_phrases))
+    log.info("Hindi TTS voice: Priyamvada (hi_IN), ALSA output: %s", ALSA_OUTPUT)
 
     try:
-        with sd.RawInputStream(samplerate=rate, blocksize=8000, device=input_device,
-                               dtype="int16", channels=int(CONFIG.get("channels", 1))) as stream:
+        with sd.RawInputStream(
+            samplerate=rate,
+            blocksize=8000,
+            device=input_device,
+            dtype="int16",
+            channels=int(CONFIG.get("channels", 1)),
+        ) as stream:
             while True:
                 data, overflowed = stream.read(4000)
                 if overflowed:
@@ -79,26 +137,27 @@ def main():
                 now = time.monotonic()
                 if any(phrase in text for phrase in wake_phrases):
                     command_deadline = now + int(CONFIG.get("command_window_seconds", 8))
-                    speak("जी, बताइए कौन से फ्लोर पर जाना है")
+                    speak("जी, बताइए कौन से फ्लोर पर जाना है", stream)
                     continue
                 if now <= command_deadline:
                     floor = identify_floor(text)
                     command_deadline = 0
                     if floor is None:
-                        speak("माफ़ कीजिए, फ्लोर समझ नहीं आया")
+                        speak("माफ़ कीजिए, फ्लोर समझ नहीं आया", stream)
                         continue
-                    speak(FLOOR_NAMES[floor] + " के लिए अनुरोध भेज रहा हूँ")
+                    speak(FLOOR_NAMES[floor] + " के लिए अनुरोध भेज रही हूँ", stream)
                     device = gpio[floor]
                     device.on()
                     time.sleep(max(0.1, int(CONFIG.get("pulse_ms", 500)) / 1000.0))
                     device.off()
                     log.info("Issued %s pulse on BCM GPIO %s", floor, CONFIG["gpio_by_floor"][floor])
-                elif text:
+                else:
                     log.debug("Ignoring speech without wake phrase")
     finally:
         for device in gpio.values():
             device.off()
             device.close()
+
 
 if __name__ == "__main__":
     main()
