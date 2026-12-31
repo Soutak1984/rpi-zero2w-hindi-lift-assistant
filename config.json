@@ -5,7 +5,7 @@
   "pulse_ms": 500,
   "sample_rate": 16000,
   "channels": 1,
-  "input_device": null,
+  "input_device": 1,
   "output_device": null,
   "output_alsa_device": "plughw:0,0",
   "piper_executable": "/opt/hindi-lift-assistant/venv/bin/piper",
