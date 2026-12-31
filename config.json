@@ -1,0 +1,18 @@
+{
+  "model_path": "/opt/hindi-lift-assistant/models/vosk-model-small-hi-0.22",
+  "wake_phrases": ["राधे राधे", "राधे राधे जी"],
+  "command_window_seconds": 8,
+  "pulse_ms": 500,
+  "sample_rate": 16000,
+  "channels": 1,
+  "input_device": null,
+  "output_device": null,
+  "active_low": true,
+  "gpio_by_floor": {
+    "ground": 5,
+    "first": 6,
+    "second": 12,
+    "third": 13,
+    "fourth": 16
+  }
+}
