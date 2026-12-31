@@ -1,0 +1,16 @@
+[Unit]
+Description=Offline Hindi Voice Lift Assistant (prototype)
+After=sound.target
+Wants=sound.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/hindi-lift-assistant
+ExecStart=/opt/hindi-lift-assistant/venv/bin/python /opt/hindi-lift-assistant/assistant.py
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
