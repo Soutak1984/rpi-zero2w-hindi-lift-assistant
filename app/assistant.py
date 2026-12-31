@@ -162,6 +162,7 @@ def main():
                         wake_found = any(p.replace(" ", "") in normalized for p in wake_phrases)
                         if wake_found:
                             command_deadline = now + int(CONFIG.get("command_window_seconds", 8))
+                            log.info("Wake phrase detected (final); starting response")
                             speak(
                                 "जी, बताइए कौन से फ्लोर पर जाना है",
                                 stream, audio_queue, recognizer,
@@ -186,6 +187,22 @@ def main():
                             log.info("Issued %s pulse on BCM GPIO %s", floor, CONFIG["gpio_by_floor"][floor])
                         else:
                             log.debug("Ignoring speech without wake phrase")
+                else:
+                    # Vosk partials can identify the wake phrase before its
+                    # silence-based final endpoint. Trigger only once per utterance.
+                    partial = json.loads(recognizer.PartialResult()).get("partial", "").strip()
+                    if partial:
+                        normalized = partial.replace(" ", "")
+                        wake_found = any(p.replace(" ", "") in normalized for p in wake_phrases)
+                        if wake_found:
+                            now = time.monotonic()
+                            command_deadline = now + int(CONFIG.get("command_window_seconds", 8))
+                            log.info("Wake phrase detected (partial): %s", partial)
+                            speak(
+                                "जी, बताइए कौन से फ्लोर पर जाना है",
+                                stream, audio_queue, recognizer,
+                            )
+                            continue
 
                 now = time.monotonic()
                 if now - last_stats_log >= 10:
