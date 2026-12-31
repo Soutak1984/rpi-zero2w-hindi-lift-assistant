@@ -7,6 +7,11 @@
   "channels": 1,
   "input_device": null,
   "output_device": null,
+  "output_alsa_device": "plughw:0,0",
+  "piper_executable": "/opt/hindi-lift-assistant/venv/bin/piper",
+  "tts_model_path": "/opt/hindi-lift-assistant/voices/hi_IN-priyamvada-medium.onnx",
+  "tts_timeout_seconds": 45,
+  "playback_timeout_seconds": 30,
   "active_low": true,
   "gpio_by_floor": {
     "ground": 5,
